@@ -1,7 +1,8 @@
 [server]
 headless = true
-enableCORS = false
-enableXsrfProtection = false
+
+[browser]
+gatherUsageStats = false
 
 [theme]
 primaryColor = "#4dabf7"

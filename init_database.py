@@ -1,6 +1,7 @@
-import sqlite3
 import os
+import sqlite3
 import sys
+
 
 def init_database():
     """Initialize the SQLite database with schema and sample data"""
@@ -43,7 +44,7 @@ def init_database():
 
     # Read and execute schema.sql
     try:
-        with open(os.path.join(db_dir, "schema.sql"), "r") as schema_file:
+        with open(os.path.join(db_dir, "schema.sql")) as schema_file:
             schema_sql = schema_file.read()
             cursor.executescript(schema_sql)
             conn.commit()
@@ -54,7 +55,7 @@ def init_database():
 
     # Read and execute sample_data.sql
     try:
-        with open(os.path.join(db_dir, "sample_data.sql"), "r") as data_file:
+        with open(os.path.join(db_dir, "sample_data.sql")) as data_file:
             data_sql = data_file.read()
             cursor.executescript(data_sql)
             conn.commit()
