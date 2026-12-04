@@ -78,8 +78,9 @@ def execute_query(query: str) -> list[dict]:
         if "not authorized" in str(exc):
             raise QueryError("That operation is not allowed. Only read-only SELECT queries are permitted.") from exc
         raise QueryError(str(exc)) from exc
-    except sqlite3.ProgrammingError as exc:
-        # e.g. "You can only execute one statement at a time."
+    except (sqlite3.ProgrammingError, sqlite3.Warning) as exc:
+        # "You can only execute one statement at a time." is a ProgrammingError on
+        # Python 3.11+ but a sqlite3.Warning (not an sqlite3.Error) on 3.10.
         raise QueryError(str(exc)) from exc
     except sqlite3.Error as exc:
         raise QueryError(str(exc)) from exc
