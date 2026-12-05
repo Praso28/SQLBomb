@@ -1,50 +1,88 @@
+"""Sandboxed SQL execution for the game.
+
+Every query runs against a fresh in-memory SQLite database built from
+``database/schema.sql`` and ``database/sample_data.sql``. Nothing a player
+types can change shared state, and the connection is further locked down:
+
+* an authorizer allows reads only (no writes, ATTACH, PRAGMA, etc.),
+* a progress handler aborts queries that run longer than ``QUERY_TIMEOUT_SECONDS``,
+* at most ``MAX_ROWS`` rows are returned.
+"""
+
+from __future__ import annotations
+
+import functools
 import sqlite3
-import os
+import time
+from pathlib import Path
 
-# Database file path
-DB_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'database', 'tictictomb.db')
+DATABASE_DIR = Path(__file__).resolve().parent.parent / "database"
+SCHEMA_FILE = DATABASE_DIR / "schema.sql"
+DATA_FILE = DATABASE_DIR / "sample_data.sql"
 
-# Check if database exists, if not initialize it
-if not os.path.exists(DB_PATH):
-    from init_database import init_database
-    init_database()
+QUERY_TIMEOUT_SECONDS = 2.0
+MAX_ROWS = 500
+# Number of SQLite VM instructions between progress-handler checks.
+_PROGRESS_INTERVAL = 10_000
 
-def execute_query(query):
-    """Execute a query and return results with column names"""
-    # Create a new connection for each query to avoid threading issues
-    with sqlite3.connect(DB_PATH) as conn:
-        cur = conn.cursor()
-        try:
-            cur.execute(query)
-            conn.commit()  # Commit any changes
-            try:
-                # Get column names from cursor description
-                columns = [desc[0] for desc in cur.description] if cur.description else []
+_ALLOWED_ACTIONS = {
+    sqlite3.SQLITE_SELECT,
+    sqlite3.SQLITE_READ,
+    sqlite3.SQLITE_FUNCTION,
+    getattr(sqlite3, "SQLITE_RECURSIVE", 33),
+}
 
-                # Fetch all rows
-                rows = cur.fetchall()
 
-                # If we have results and column names, convert to a list of dictionaries
-                if rows and columns:
-                    # Create a list of dictionaries with column names as keys
-                    results = []
-                    for row in rows:
-                        result_dict = {}
-                        for i, col in enumerate(columns):
-                            if i < len(row):
-                                result_dict[col] = row[i]
-                        results.append(result_dict)
-                    return results
-                elif rows:
-                    # If we have rows but no column names, return the raw rows
-                    return rows
-                else:
-                    # No results
-                    return []
-            except sqlite3.Error as e:
-                print(f"Fetch error: {e}")
-                # If no results to fetch (e.g., for INSERT/UPDATE)
-                return []
-        except Exception as e:
-            print(f"Query error: {e}")
+class QueryError(Exception):
+    """A player-facing error raised when a query cannot be run."""
+
+
+@functools.lru_cache(maxsize=1)
+def _seed_script() -> str:
+    return SCHEMA_FILE.read_text(encoding="utf-8") + "\n" + DATA_FILE.read_text(encoding="utf-8")
+
+
+def _authorizer(action, arg1, arg2, db_name, trigger):  # noqa: ARG001 - sqlite3 callback signature
+    if action in _ALLOWED_ACTIONS:
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
+def _new_connection() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(_seed_script())
+    conn.set_authorizer(_authorizer)
+    return conn
+
+
+def execute_query(query: str) -> list[dict]:
+    """Run a read-only query and return its rows as a list of dicts.
+
+    Raises ``QueryError`` with a readable message on any failure.
+    """
+    conn = _new_connection()
+    deadline = time.monotonic() + QUERY_TIMEOUT_SECONDS
+    conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, _PROGRESS_INTERVAL)
+    try:
+        cur = conn.execute(query)
+        if cur.description is None:
             return []
+        columns = [desc[0] for desc in cur.description]
+        rows = cur.fetchmany(MAX_ROWS)
+        return [dict(zip(columns, row, strict=True)) for row in rows]
+    except sqlite3.OperationalError as exc:
+        if "interrupted" in str(exc):
+            raise QueryError(
+                f"Query took longer than {QUERY_TIMEOUT_SECONDS:g} seconds and was stopped."
+            ) from exc
+        if "not authorized" in str(exc):
+            raise QueryError("That operation is not allowed. Only read-only SELECT queries are permitted.") from exc
+        raise QueryError(str(exc)) from exc
+    except (sqlite3.ProgrammingError, sqlite3.Warning) as exc:
+        # "You can only execute one statement at a time." is a ProgrammingError on
+        # Python 3.11+ but a sqlite3.Warning (not an sqlite3.Error) on 3.10.
+        raise QueryError(str(exc)) from exc
+    except sqlite3.Error as exc:
+        raise QueryError(str(exc)) from exc
+    finally:
+        conn.close()

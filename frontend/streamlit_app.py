@@ -1,8 +1,10 @@
+import html
+import time
+
 import streamlit as st
-import time  # Still needed for sleep function
-from backend.db import execute_query
-from backend.game_logic import validate_query, update_game_state
-from backend.utils import format_time
+
+from backend.db import MAX_ROWS, QueryError, execute_query
+from backend.game_logic import check_query, is_correct_answer, update_game_state
 
 # Game storyline with rich narrative
 STORYLINE = {
@@ -475,7 +477,7 @@ def main_app():
         col1, col2 = st.columns(2)
 
         with col1:
-            st.markdown(f"""
+            st.markdown("""
             <div style="background-color: #343a40; padding: 20px; border-radius: 5px; border-left: 4px solid #69db7c;">
                 <div style="display: flex; align-items: center; margin-bottom: 15px;">
                     <span style="font-size: 28px; margin-right: 15px;">♣</span>
@@ -490,7 +492,7 @@ def main_app():
             """, unsafe_allow_html=True)
 
         with col2:
-            st.markdown(f"""
+            st.markdown("""
             <div style="background-color: #343a40; padding: 20px; border-radius: 5px; border-left: 4px solid #4dabf7;">
                 <div style="display: flex; align-items: center; margin-bottom: 15px;">
                     <span style="font-size: 28px; margin-right: 15px;">♦</span>
@@ -595,9 +597,9 @@ def main_app():
 
             # Verify button
             if st.button("VERIFY", key="verify_button", use_container_width=True):
-                if verification_answer.strip() == correct_answer:
+                if is_correct_answer(verification_answer, correct_answer):
                     # Correct answer
-                    st.success(f"✅ Correct! Moving to the next stage...")
+                    st.success("✅ Correct! Moving to the next stage...")
 
                     # Reset verification state
                     st.session_state.verification_needed = False
@@ -852,10 +854,12 @@ access_logs → bombs (via bomb_id)
                         # Display results in a styled dataframe
                         st.markdown("<p style='color: #f8f9fa;'><b>Results:</b></p>", unsafe_allow_html=True)
                         st.dataframe(data=results, use_container_width=True, height=400)
+                        if len(results) >= MAX_ROWS:
+                            st.caption(f"Showing the first {MAX_ROWS} rows.")
                     except Exception as e:
                         st.error(f"Error displaying results: {str(e)}")
                         st.json(results)  # Fallback to JSON display
-                else:
+                elif not st.session_state.game_state.get('last_query_error'):
                     st.info("Query executed successfully, but returned no results.")
 
                 # Display error if there was one
@@ -864,61 +868,31 @@ access_logs → bombs (via bomb_id)
                     <div style="background-color: #2b3035; padding: 10px; border-radius: 5px; margin-top: 15px; border-left: 4px solid #ff6b6b;">
                         <p style="color: #ff6b6b; margin: 0;"><b>Error:</b> {}</p>
                     </div>
-                    """.format(st.session_state.game_state['last_query_error']), unsafe_allow_html=True)
+                    """.format(html.escape(st.session_state.game_state['last_query_error'])), unsafe_allow_html=True)
 
                 st.markdown("</div>", unsafe_allow_html=True)
 
         # Execute Query button logic
         if execute_btn:
-            try:
-                if validate_query(query):
-                    # Store the query for display
-                    st.session_state.game_state['last_query'] = query
-                    st.session_state.game_state['last_query_error'] = None
-
-                    # Execute the query
+            game_state = st.session_state.game_state
+            ok, message = check_query(query)
+            if not ok:
+                st.error(message)
+            else:
+                game_state['last_query'] = query
+                game_state['last_query_error'] = None
+                try:
                     results = execute_query(query)
-
-                    # Store the results in session state
-                    st.session_state.game_state['last_query_results'] = results
-
-                    if results:
-                        # Create a success message
-                        st.markdown("""
-                        <div style='background-color: #d4edda; border-radius: 5px; padding: 10px; margin-top: 10px;'>
-                            <p style='color: #28a745; font-weight: bold;'>✅ Query Successful!</p>
-                        </div>
-                        """, unsafe_allow_html=True)
-
-                        # Update game state based on query results
-                        stage_completed = update_game_state(
-                            current_stage,
-                            results,
-                            st.session_state.game_state
-                        )
-
-                        # Handle stage completion with verification step
-                        if stage_completed:
-                            # Set verification needed flag
-                            st.session_state.verification_needed = True
-                            st.session_state.verification_stage = current_stage
-
-                            # Show verification form
-                            st.success(f"🎯 You've found something important! Please verify your findings to proceed.")
-                            st.rerun()
-                    else:
-                        st.info("Query executed successfully, but returned no results.")
+                except QueryError as e:
+                    game_state['last_query_results'] = []
+                    game_state['last_query_error'] = str(e)
                 else:
-                    st.error("Invalid query. Only SELECT statements are allowed, and certain operations are restricted for security.")
-            except Exception as e:
-                error_msg = str(e)
-                st.error(f"Error executing query: {error_msg}")
-                # Store the error in session state
-                st.session_state.game_state['last_query_results'] = []
-                st.session_state.game_state['last_query_error'] = error_msg
-
-            # Force a rerun to update the display
-            st.rerun()
+                    game_state['last_query_results'] = results
+                    if results and update_game_state(current_stage, results, game_state):
+                        st.session_state.verification_needed = True
+                        st.session_state.verification_stage = current_stage
+                # Rerun so the results panel above reflects the new query
+                st.rerun()
 
         # No game over condition needed since we removed the timer
 
